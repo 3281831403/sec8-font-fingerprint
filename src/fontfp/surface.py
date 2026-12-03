@@ -27,7 +27,7 @@ def fold_family(value):
     """Fold a family name: collapse whitespace, lowercase, bound the length."""
     if not isinstance(value, str):
         raise ValueError("invalid family")
-    text = value.strip().lower()
+    text = " ".join(value.lower().split())
     if not 1 <= len(text) <= 64 or any(ch not in _FAMILY_CHARS for ch in text):
         raise ValueError("invalid family")
     if text[0] == " " or text[-1] == " ":
@@ -38,7 +38,7 @@ def fold_family(value):
 def _fold_profile(value):
     if not isinstance(value, str):
         raise ValueError("invalid profile")
-    text = value.strip()
+    text = value.strip().lower()
     if not 2 <= len(text) <= 24 or any(ch not in _PROFILE_CHARS for ch in text):
         raise ValueError("invalid profile")
     if not text[0].isalpha():
@@ -59,7 +59,11 @@ def nearest_weight(value):
     """Snap a requested weight to the hundred ladder, with ties going lighter."""
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError("invalid weight")
-    snapped = ((value + 50) // WEIGHT_STEP) * WEIGHT_STEP
+    if not 1 <= value <= 1000:
+        raise ValueError("invalid weight")
+    # Half-grid points round down to the lighter rung; integer-only inputs
+    # make (step / 2 - 1) an exact half-down correction.
+    snapped = ((value + WEIGHT_STEP // 2 - 1) // WEIGHT_STEP) * WEIGHT_STEP
     return max(WEIGHT_MIN, min(WEIGHT_MAX, snapped))
 
 
@@ -69,7 +73,8 @@ def bucket(px):
         raise ValueError("invalid measure")
     if not math.isfinite(px) or not 0 <= px <= PX_MAX:
         raise ValueError("invalid measure")
-    return int(px / float(BUCKET))
+    # Nearest grid line; a point landing exactly half a cell high rounds up.
+    return int(math.floor(px / float(BUCKET) + 0.5))
 
 
 def face_key(family, weight, style):
@@ -98,6 +103,9 @@ def parse_request(raw):
             raise ValueError("invalid request")
         if field not in REQUEST_PARAMS:
             warnings.append("unknown:" + field)
+            continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
             continue
         seen[field] = value.strip()
     if "px" not in seen:
@@ -179,7 +187,7 @@ def _copy(state):
 
 
 def _resolve_family(state, family):
-    return family
+    return state["aliases"].get(family, family)
 
 
 def _verdict(state, rec):
@@ -187,9 +195,11 @@ def _verdict(state, rec):
     codes = []
     if family not in state["families"]:
         codes.append("unknown-family")
+    if rec["style"] not in state["styles"]:
+        codes.append("unsupported-style")
     weight = nearest_weight(rec["weight"])
     face = "%s|%d|%s" % (family, weight, rec["style"])
-    if face not in state["faces"] and len(state["faces"]) > MAX_FACES:
+    if face not in state["faces"] and len(state["faces"]) >= MAX_FACES:
         codes.append("face-budget")
     return tuple(sorted(set(codes))), family, weight, face
 
@@ -214,6 +224,8 @@ def resolve(state, raws):
     _check_state(state)
     if not isinstance(raws, (list, tuple)):
         raise ValueError("invalid batch")
+    # Parse the whole batch before touching anything: a single failure must
+    # leave the caller's profile untouched and record no faces.
     parsed = []
     for item in raws:
         if isinstance(item, str):
@@ -222,7 +234,7 @@ def resolve(state, raws):
             parsed.append(_check_request(item))
         else:
             raise ValueError("invalid request")
-    snapshot = state
+    snapshot = _copy(state)
     accepted = []
     reports = []
     for rec in parsed:
